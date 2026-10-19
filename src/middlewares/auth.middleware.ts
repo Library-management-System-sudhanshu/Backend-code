@@ -86,7 +86,7 @@ export const requireRoles = (...roles: string[]) => {
       return;
     }
 
-    const hasRole = roles.includes(req.user.role);
+    const hasRole = roles.includes(req.user.role) || req.user.role === 'SUPER_ADMIN';
     if (!hasRole) {
       res.status(403).json({ message: 'Forbidden: Access denied' });
       return;

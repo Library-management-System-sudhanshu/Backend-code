@@ -46,9 +46,26 @@ export function getDatabaseConfig(env: NodeJS.ProcessEnv = process.env): {
     dialect: 'postgres',
     dialectModule: require('pg'),
     logging: false,
-    pool: { max: 5, min: 0, acquire: 30000, idle: 10000 },
+    pool: { max: 5, min: 0, acquire: 30000, idle: 10000, evict: 1000 },
+    retry: {
+      max: 3,
+      match: [
+        /SequelizeConnectionError/,
+        /SequelizeConnectionRefusedError/,
+        /SequelizeHostNotFoundError/,
+        /SequelizeHostNotReachableError/,
+        /SequelizeInvalidConnectionError/,
+        /SequelizeConnectionTimedOutError/,
+        /TimeoutError/,
+        /EHOSTUNREACH/,
+        /ECONNRESET/,
+        /ETIMEDOUT/,
+      ],
+    },
     dialectOptions: {
       connectionTimeoutMillis: 10000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
       ssl: sslEnabled
         ? {
             rejectUnauthorized: true,

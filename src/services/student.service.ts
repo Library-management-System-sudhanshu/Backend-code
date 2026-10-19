@@ -1,3 +1,4 @@
+import { expirationWindow } from './expiration-window';
 import { WorkspaceMembership } from '../models/workspace-membership.model';
 import { requireWorkspaceWrite } from './workspace-access.service';
 import crypto from 'node:crypto';
@@ -93,7 +94,33 @@ export class StudentService {
     const { filterShiftId, filterExpiration } = query;
     const allocationWhere: any = { isActive: true };
     if (filterShiftId) {
-      allocationWhere.shiftId = filterShiftId;
+      const selectedShift = await Shift.findByPk(filterShiftId);
+      if (selectedShift) {
+        if (selectedShift.type === 'CLUBBED') {
+          const ids = [selectedShift.id, ...(selectedShift.baseShiftIds || [])];
+          allocationWhere.shiftId = { [Op.in]: ids };
+        } else {
+          const clubbedShifts = await Shift.findAll({
+            where: {
+              workspaceId,
+              type: 'CLUBBED',
+            },
+            attributes: ['id', 'baseShiftIds'],
+          });
+          const matchingClubbedIds = clubbedShifts
+            .filter(
+              (cs) =>
+                Array.isArray(cs.baseShiftIds) &&
+                cs.baseShiftIds.includes(filterShiftId),
+            )
+            .map((cs) => cs.id);
+          allocationWhere.shiftId = {
+            [Op.in]: [filterShiftId, ...matchingClubbedIds],
+          };
+        }
+      } else {
+        allocationWhere.shiftId = filterShiftId;
+      }
     }
     let requiredAllocation = filterShiftId ? true : false;
     if (filterExpiration) {
@@ -114,9 +141,7 @@ export class StudentService {
         } else if (filterExpiration === 'EXPIRED') {
           allocationWhere.endDate = { [Op.lt]: today };
         } else if (filterExpiration === 'EXPIRING_SOON') {
-          const sevenDaysLater = new Date(today);
-          sevenDaysLater.setDate(today.getDate() + 7);
-          allocationWhere.endDate = { [Op.between]: [today, sevenDaysLater] };
+          allocationWhere.endDate = expirationWindow(query.days);
         }
       }
     }
@@ -137,7 +162,7 @@ export class StudentService {
         {
           model: StudentSubscription,
           required: false,
-          include: [{ all: true }],
+          include: [{ model: SubscriptionPlan }],
         },
         {
           model: Payment,
@@ -561,9 +586,14 @@ export class StudentService {
       { isActive: false },
       { where: { studentProfileId: id, isActive: true }, transaction },
     );
+    await SeatAllocation.destroy({
+      where: { studentProfileId: id },
+      transaction,
+    });
     for (const seatId of new Set(allocations.map((a) => a.seatId))) {
       const count = await SeatAllocation.count({
-        where: { seatId, isActive: true },
+        where: { seatId, isActive: true, endDate: { [Op.gt]: new Date() } },
+        include: [{ model: StudentProfile, required: true }],
         transaction,
       });
       if (!count)

@@ -98,8 +98,8 @@ export class PaymentService {
         } as any,
         { transaction },
       );
-      if (data.method === PaymentMethod.CASH)
-        await this.settle(row, `CASH-${crypto.randomUUID()}`, transaction);
+      if (data.method === PaymentMethod.CASH || data.method === PaymentMethod.UPI)
+        await this.settle(row, `${data.method}-${crypto.randomUUID()}`, transaction);
       return row;
     });
     if (data.method === PaymentMethod.RAZORPAY) {

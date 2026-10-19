@@ -2,7 +2,8 @@ import { WorkspaceMembership } from '../models/workspace-membership.model';
 import { StudentProfile } from '../models/student-profile.model';
 import { Seat } from '../models/seat.model';
 import { Payment } from '../models/payment.model';
-import { StudentSubscription } from '../models/student-subscription.model';
+import { SeatAllocation } from '../models/seat-allocation.model';
+import { expirationWindow } from './expiration-window';
 import { User } from '../models/user.model';
 import { Room } from '../models/room.model';
 import { Floor } from '../models/floor.model';
@@ -13,7 +14,11 @@ import { SaaSPlan } from '../models/saas-plan.model';
 import { Op } from 'sequelize';
 
 export class DashboardService {
-  async getMetrics(workspaceId: string, branchId?: string) {
+  async getMetrics(workspaceId: string, branchId?: string, days?: unknown) {
+    if (!workspaceId) {
+      return this.getSuperAdminMetrics();
+    }
+
     // Active students
     const activeStudents = await StudentProfile.count({
       include: [{ model: User }],
@@ -102,24 +107,19 @@ export class DashboardService {
       0,
     );
 
-    // Expiring subscriptions (next 7 days)
-    const sevenDaysFromNow = new Date();
-    sevenDaysFromNow.setDate(sevenDaysFromNow.getDate() + 7);
-    const expiringSubscriptions = await StudentSubscription.count({
+    // Count each student once, using the same allocations as the student filter.
+    const expiringSubscriptions = await StudentProfile.count({
+      where: { workspaceId, ...(branchId ? { branchId } : {}) },
+      distinct: true,
+      col: 'id',
       include: [
+        { model: User, required: true },
         {
-          model: StudentProfile,
-          where: { workspaceId, ...(branchId ? { branchId } : {}) },
+          model: SeatAllocation,
           required: true,
-          include: [{ model: User }],
+          where: { isActive: true, endDate: expirationWindow(days) },
         },
       ],
-      where: {
-        status: 'ACTIVE',
-        endDate: {
-          [Op.between]: [today, sevenDaysFromNow],
-        },
-      },
     });
 
     // Mock charts data

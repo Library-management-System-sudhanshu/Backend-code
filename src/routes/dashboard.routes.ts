@@ -13,7 +13,7 @@ router.use(authenticateJWT);
 
 router.get(
   '/metrics',
-  requireRoles('OWNER', 'MANAGER', 'STAFF'),
+  requireRoles('OWNER', 'MANAGER', 'STAFF', 'SUPER_ADMIN'),
   tenantIsolation,
   (req, res, next) => controller.getMetrics(req, res, next),
 );

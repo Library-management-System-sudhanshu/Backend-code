@@ -8,6 +8,8 @@ import {
   MembershipBranch,
 } from '../models/workspace-membership.model';
 import { WorkspaceAccessGrant } from '../models/workspace-access-grant.model';
+import { WorkspaceSubscription } from '../models/workspace-subscription.model';
+import { SaaSPlan } from '../models/saas-plan.model';
 import {
   BadRequestException,
   ForbiddenException,
@@ -96,7 +98,28 @@ export class WorkspaceAdminService {
           { role: data.role, status: data.status || 'ACTIVE' },
           { transaction },
         );
-      else
+      else {
+        const subscription = await WorkspaceSubscription.findOne({
+          where: { workspaceId },
+          include: [SaaSPlan],
+          transaction,
+        });
+        const staffLimit = subscription?.saasPlan?.maxStaff ?? -1;
+        if (staffLimit >= 0) {
+          const currentStaffCount = await WorkspaceMembership.count({
+            where: {
+              workspaceId,
+              role: ['MANAGER', 'STAFF'],
+              status: 'ACTIVE',
+            },
+            transaction,
+          });
+          if (currentStaffCount >= staffLimit) {
+            throw new BadRequestException(
+              `Staff account limit of ${staffLimit} reached for your subscription plan. Please upgrade your plan.`,
+            );
+          }
+        }
         membership = await WorkspaceMembership.create(
           {
             userId: user.id,
@@ -106,6 +129,7 @@ export class WorkspaceAdminService {
           } as any,
           { transaction },
         );
+      }
       await MembershipBranch.destroy({
         where: { membershipId: membership.id },
         transaction,

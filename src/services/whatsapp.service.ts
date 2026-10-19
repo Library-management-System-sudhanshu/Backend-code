@@ -4,6 +4,9 @@ import { StudentProfile } from '../models/student-profile.model';
 import { User } from '../models/user.model';
 import { SeatAllocation } from '../models/seat-allocation.model';
 import { StudentSubscription } from '../models/student-subscription.model';
+import { WorkspaceSubscription } from '../models/workspace-subscription.model';
+import { SaaSPlan } from '../models/saas-plan.model';
+import { BadRequestException } from '../middlewares/error.middleware';
 
 export class WhatsAppService {
   private static customTemplates: any[] = [];
@@ -96,6 +99,16 @@ export class WhatsAppService {
   }
 
   async sendBroadcast(workspaceId: string, data: any) {
+    const subscription = await WorkspaceSubscription.findOne({
+      where: { workspaceId },
+      include: [SaaSPlan],
+    });
+    if (subscription?.saasPlan && subscription.saasPlan.allowWhatsApp === false) {
+      throw new BadRequestException(
+        'WhatsApp Broadcast access is disabled on your current plan (Starter / Basic). Please upgrade to Standard, Growth, or Elite.',
+      );
+    }
+
     const { templateId, customVariables, filters, studentIds } = data;
     const { branchId, shiftId, status } = filters || {};
 

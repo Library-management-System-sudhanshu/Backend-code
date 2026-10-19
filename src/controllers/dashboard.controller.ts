@@ -14,6 +14,7 @@ export class DashboardController {
       const result = await dashboardService.getMetrics(
         workspaceId,
         req.query.branchId as string,
+        req.query.days,
       );
       res.status(200).json(result);
     } catch (error) {
