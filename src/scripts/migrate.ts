@@ -9,6 +9,7 @@ async function main() {
       '002-memberships-and-access.sql',
       '003-cascade-account-deletion.sql',
       '004-cascade-users-on-workspace-delete.sql',
+      '005-add-saas-plan-columns.sql',
     ]) {
       const sql = await fs.readFile(
         path.resolve(__dirname, '../../migrations', name),

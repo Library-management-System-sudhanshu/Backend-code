@@ -64,6 +64,13 @@ router.get(
   resourceAccess('workspace', 'id'),
   (req, res, next) => controller.getSaaSSubscription(req, res, next),
 );
+router.patch(
+  '/:id/saas-subscription',
+  requireRoles('SUPER_ADMIN'),
+  tenantIsolation,
+  resourceAccess('workspace', 'id'),
+  (req, res, next) => controller.updateWorkspaceSubscription(req, res, next),
+);
 router.post(
   '/:id/start-trial',
   requireRoles('SUPER_ADMIN', 'OWNER'),

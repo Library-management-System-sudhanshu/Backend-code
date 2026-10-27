@@ -369,4 +369,20 @@ export class WorkspaceController {
       next(error);
     }
   }
+
+  async updateWorkspaceSubscription(
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> {
+    try {
+      const result = await workspaceService.updateWorkspaceSubscription(
+        req.params.id as string,
+        req.body,
+      );
+      res.status(200).json(result);
+    } catch (error) {
+      next(error);
+    }
+  }
 }

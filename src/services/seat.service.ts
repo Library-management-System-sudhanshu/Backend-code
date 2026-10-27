@@ -1,3 +1,4 @@
+import { PaymentService } from './payment.service';
 import { WorkspaceSubscription } from '../models/workspace-subscription.model';
 import { SaaSPlan } from '../models/saas-plan.model';
 import { Floor } from '../models/floor.model';
@@ -18,6 +19,8 @@ import {
   NotFoundException,
   BadRequestException,
 } from '../middlewares/error.middleware';
+
+const paymentService = new PaymentService();
 
 export class SeatService {
   async getSeatMap(branchId: string, studentUserId?: string) {
@@ -462,11 +465,38 @@ export class SeatService {
       );
       for (const id of new Set([...old.map((a) => a.seatId), seatId]))
         await this.refreshSeat(id, transaction);
-      return result;
+
+      // If payment data is provided, execute payment within the EXACT SAME transaction!
+      // If payment fails (e.g. invalid amount, discount exceeds total, network/validation error),
+      // the error will throw here, causing Sequelize to ROLLBACK the entire transaction.
+      // The seat allocation, seat status update, and old allocation deactivation will all be reverted!
+      let paymentResult: any = null;
+      if (data.payment) {
+        paymentResult = await paymentService.createPayment(
+          {
+            ...data.payment,
+            studentProfileId,
+            shiftId: data.payment.shiftId || shift.id,
+          },
+          true,
+          transaction,
+        );
+      }
+
+      const resObj = typeof (result as any).toJSON === 'function' ? (result as any).toJSON() : result;
+      return {
+        ...resObj,
+        payment: paymentResult?.payment,
+        razorpayOrder: paymentResult?.razorpayOrder,
+      };
     });
   }
 
-  async transferSeat(allocationId: string, targetSeatId: string) {
+  async transferSeat(
+    allocationId: string,
+    targetSeatId?: string,
+    targetShiftId?: string,
+  ) {
     const current = await SeatAllocation.findByPk(allocationId);
     if (!current) throw new NotFoundException('Allocation not found');
     return sequelize.transaction(async (transaction) => {
@@ -484,44 +514,117 @@ export class SeatService {
         { transaction },
       );
       if (!student) throw new NotFoundException('Student not found');
-      await this.seatInBranch(targetSeatId, student.branchId, transaction);
-      if (allocation.seatId === targetSeatId) return allocation;
-      const all = await SeatAllocation.findAll({
-        where: {
-          studentProfileId: student.id,
-          seatId: allocation.seatId,
-          isActive: true,
-        },
-        transaction,
-      });
+
+      const finalSeatId = targetSeatId || allocation.seatId;
+      const finalShiftId = targetShiftId || allocation.shiftId;
+
+      if (
+        allocation.seatId === finalSeatId &&
+        allocation.shiftId === finalShiftId
+      ) {
+        return allocation;
+      }
+
+      await this.seatInBranch(finalSeatId, student.branchId, transaction);
+
       let result;
-      for (const row of all) {
-        const start = row.startDate > new Date() ? row.startDate : new Date();
-        if (row.endDate <= start) continue;
+      if (targetShiftId && targetShiftId !== allocation.shiftId) {
+        const shift = await Shift.findOne({
+          where: { id: targetShiftId, workspaceId: student.workspaceId },
+          transaction,
+        });
+        if (!shift) throw new BadRequestException('Invalid target shift');
+        if (shift.type === 'CLUBBED') {
+          const baseShiftIds = shift.baseShiftIds || [];
+          if (!baseShiftIds.length) {
+            throw new BadRequestException('Clubbed shift has no base shifts');
+          }
+          const baseShifts = await Shift.findAll({
+            where: {
+              id: baseShiftIds,
+              workspaceId: student.workspaceId,
+              type: 'BASE',
+            },
+            transaction,
+          });
+          if (baseShifts.length !== baseShiftIds.length) {
+            throw new BadRequestException('Invalid base shifts');
+          }
+        }
+
+        const start =
+          allocation.startDate > new Date()
+            ? allocation.startDate
+            : new Date();
+        if (allocation.endDate <= start) {
+          throw new BadRequestException('Allocation has already expired');
+        }
+
         await this.assertAvailable(
-          targetSeatId,
-          [row.shiftId],
+          finalSeatId,
+          [shift.id],
           start,
-          row.endDate,
+          allocation.endDate,
           student.id,
           transaction,
         );
-        await row.update({ isActive: false }, { transaction });
+
+        await allocation.update({ isActive: false }, { transaction });
+
         result = await SeatAllocation.create(
           {
-            workspaceId: row.workspaceId,
+            workspaceId: student.workspaceId,
             studentProfileId: student.id,
-            seatId: targetSeatId,
-            shiftId: row.shiftId,
+            seatId: finalSeatId,
+            shiftId: shift.id,
             startDate: start,
-            endDate: row.endDate,
+            endDate: allocation.endDate,
             isActive: true,
           } as any,
           { transaction },
         );
+      } else {
+        const all = await SeatAllocation.findAll({
+          where: {
+            studentProfileId: student.id,
+            seatId: allocation.seatId,
+            isActive: true,
+          },
+          transaction,
+        });
+
+        for (const row of all) {
+          const start =
+            row.startDate > new Date() ? row.startDate : new Date();
+          if (row.endDate <= start) continue;
+          await this.assertAvailable(
+            finalSeatId,
+            [row.shiftId],
+            start,
+            row.endDate,
+            student.id,
+            transaction,
+          );
+          await row.update({ isActive: false }, { transaction });
+          result = await SeatAllocation.create(
+            {
+              workspaceId: row.workspaceId,
+              studentProfileId: student.id,
+              seatId: finalSeatId,
+              shiftId: row.shiftId,
+              startDate: start,
+              endDate: row.endDate,
+              isActive: true,
+            } as any,
+            { transaction },
+          );
+        }
       }
+
       await this.refreshSeat(allocation.seatId, transaction);
-      await this.refreshSeat(targetSeatId, transaction);
+      if (allocation.seatId !== finalSeatId) {
+        await this.refreshSeat(finalSeatId, transaction);
+      }
       return result;
     });
   }

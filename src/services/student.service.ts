@@ -82,11 +82,17 @@ export class StudentService {
     const { search, branchId, status, limit = 10, page = 1 } = query;
     const offset = (page - 1) * limit;
     const userWhere: any = {};
-    const profileWhere: any = { workspaceId };
+    const profileWhere: any = {};
+    if (workspaceId) {
+      profileWhere.workspaceId = workspaceId;
+    }
     if (search) {
       profileWhere[Op.or] = [
         { displayName: { [Op.iLike]: `%${search}%` } },
         { contactEmail: { [Op.iLike]: `%${search}%` } },
+        { contactMobile: { [Op.iLike]: `%${search}%` } },
+        { guardianName: { [Op.iLike]: `%${search}%` } },
+        { aadharNumber: { [Op.iLike]: `%${search}%` } },
       ];
     }
     if (branchId) profileWhere.branchId = branchId;
@@ -154,6 +160,10 @@ export class StudentService {
           attributes: ['id', 'name', 'email', 'mobile', 'avatar'],
         },
         {
+          model: Branch,
+          required: false,
+        },
+        {
           model: SeatAllocation,
           required: requiredAllocation,
           where: allocationWhere,
@@ -170,7 +180,7 @@ export class StudentService {
         },
       ],
       distinct: true,
-      limit: Math.min(100, Math.max(1, Number(limit) || 10)),
+      limit: Math.min(1000, Math.max(1, Number(limit) || 10)),
       offset: Number(offset),
       order: [['createdAt', 'DESC']],
     });
@@ -179,7 +189,7 @@ export class StudentService {
       total: count,
       page: Number(page),
       distinct: true,
-      limit: Math.min(100, Math.max(1, Number(limit) || 10)),
+      limit: Math.min(1000, Math.max(1, Number(limit) || 10)),
     };
   }
   async getStudentById(id: string) {
@@ -516,51 +526,186 @@ export class StudentService {
     id: string,
     data: any,
     transaction?: Transaction,
+    actor?: any,
   ): Promise<any> {
     if (!transaction)
-      return sequelize.transaction((t) => this.updateStudent(id, data, t));
+      return sequelize.transaction((t) => this.updateStudent(id, data, t, actor));
+
     const profile = await StudentProfile.findByPk(id, {
-      ...{ include: [User] },
+      include: [User],
       transaction,
     });
     if (!profile) throw new NotFoundException('Student profile not found');
     const user = profile.user;
-    if (
-      data.branchId &&
-      !(await Branch.findOne({
+
+    // 1. Validation for Name
+    if (data.name !== undefined) {
+      if (typeof data.name !== 'string' || data.name.trim().length < 2) {
+        throw new BadRequestException('Full name must be at least 2 characters');
+      }
+      if (data.name.trim().length > 100) {
+        throw new BadRequestException('Full name cannot exceed 100 characters');
+      }
+    }
+
+    // 2. Validation for Email & Uniqueness
+    if (data.email !== undefined) {
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      const normalizedEmail = String(data.email).trim().toLowerCase();
+      if (!emailRegex.test(normalizedEmail)) {
+        throw new BadRequestException('Please provide a valid email address');
+      }
+      if (normalizedEmail.length > 150) {
+        throw new BadRequestException('Email address cannot exceed 150 characters');
+      }
+      if (user && normalizedEmail !== user.email?.toLowerCase()) {
+        const existing = await User.findOne({
+          where: {
+            email: normalizedEmail,
+            id: { [Op.ne]: user.id },
+          },
+          transaction,
+        });
+        if (existing) {
+          throw new BadRequestException('An account with this email address already exists');
+        }
+      }
+    }
+
+    // 3. Validation for Mobile
+    if (data.mobile !== undefined && data.mobile !== null && String(data.mobile).trim() !== '') {
+      const mobileClean = String(data.mobile).trim();
+      const phoneRegex = /^\+?[0-9\s\-]{7,15}$/;
+      if (!phoneRegex.test(mobileClean)) {
+        throw new BadRequestException('Please provide a valid mobile number (7 to 15 digits)');
+      }
+    }
+
+    // 4. Validation for Guardian Mobile
+    if (data.guardianMobile !== undefined && data.guardianMobile !== null && String(data.guardianMobile).trim() !== '') {
+      const gMobileClean = String(data.guardianMobile).trim();
+      const phoneRegex = /^\+?[0-9\s\-]{7,15}$/;
+      if (!phoneRegex.test(gMobileClean)) {
+        throw new BadRequestException('Please provide a valid guardian contact number (7 to 15 digits)');
+      }
+    }
+
+    // 5. Validation for Guardian Name
+    if (data.guardianName !== undefined && data.guardianName !== null && String(data.guardianName).trim() !== '') {
+      if (typeof data.guardianName !== 'string' || data.guardianName.trim().length > 100) {
+        throw new BadRequestException('Guardian name cannot exceed 100 characters');
+      }
+    }
+
+    // 6. Validation for Aadhar Number
+    if (data.aadharNumber !== undefined && data.aadharNumber !== null && String(data.aadharNumber).trim() !== '') {
+      const aadharClean = String(data.aadharNumber).replace(/\s+/g, '');
+      if (!/^\d{12}$/.test(aadharClean)) {
+        throw new BadRequestException('Aadhar number must be exactly 12 digits');
+      }
+    }
+
+    // 7. Validation for Gender
+    if (data.gender !== undefined && data.gender !== null && String(data.gender).trim() !== '') {
+      const validGenders = ['MALE', 'FEMALE', 'OTHER'];
+      if (!validGenders.includes(String(data.gender).toUpperCase())) {
+        throw new BadRequestException('Gender must be MALE, FEMALE, or OTHER');
+      }
+    }
+
+    // 8. Validation for Status
+    if (data.status !== undefined && data.status !== null) {
+      const validStatuses = ['PENDING', 'APPROVED', 'REJECTED', 'WAITLISTED'];
+      if (!validStatuses.includes(data.status)) {
+        throw new BadRequestException('Invalid status. Allowed values: PENDING, APPROVED, REJECTED, WAITLISTED');
+      }
+    }
+
+    // 9. Validation for Branch
+    if (data.branchId) {
+      const branch = await Branch.findOne({
         where: { id: data.branchId, workspaceId: profile.workspaceId },
         transaction,
-      }))
-    ) {
-      throw new BadRequestException('Branch does not belong to this workspace');
+      });
+      if (!branch) {
+        throw new BadRequestException('Selected branch does not belong to this workspace');
+      }
     }
-    await profile.update(
-      {
-        displayName: data.name ?? profile.displayName,
-        contactEmail: data.email ?? profile.contactEmail,
-        contactMobile: data.mobile ?? profile.contactMobile,
-        avatar: data.avatar ?? profile.avatar,
-        guardianName: data.guardianName ?? profile.guardianName,
-        guardianMobile: data.guardianMobile ?? profile.guardianMobile,
-        aadharNumber: data.aadharNumber ?? profile.aadharNumber,
-        gender: data.gender ?? profile.gender,
-        address: data.address ?? profile.address,
-        branchId: data.branchId ?? profile.branchId,
-        status: data.status ?? profile.status,
-        joiningDate: data.joiningDate ?? profile.joiningDate,
-      },
-      { transaction },
-    );
-    return {
-      user: {
-        id: user.id,
-        name: profile.displayName,
-        email: profile.contactEmail,
-        mobile: profile.contactMobile,
-        avatar: profile.avatar,
-      },
-      profile,
-    };
+
+    // 10. Validation for Due Amount
+    if (data.dueAmount !== undefined && data.dueAmount !== null) {
+      const due = Number(data.dueAmount);
+      if (isNaN(due) || due < 0) {
+        throw new BadRequestException('Due amount must be a valid number greater than or equal to 0');
+      }
+    }
+
+    // 11. Validation for Joining Date
+    if (data.joiningDate !== undefined && data.joiningDate !== null) {
+      const d = new Date(data.joiningDate);
+      if (isNaN(d.getTime())) {
+        throw new BadRequestException('Invalid joining date');
+      }
+    }
+
+    // 12. Validation for Password
+    if (data.password !== undefined && data.password !== null && String(data.password).trim() !== '') {
+      if (String(data.password).trim().length < 6) {
+        throw new BadRequestException('Password must be at least 6 characters long');
+      }
+    }
+
+    // 13. Validation for Address
+    if (data.address !== undefined && data.address !== null && typeof data.address === 'string' && data.address.trim().length > 500) {
+      throw new BadRequestException('Address cannot exceed 500 characters');
+    }
+
+    // Synchronize User table
+    if (user) {
+      const userUpdates: any = {};
+      if (data.name !== undefined) userUpdates.name = data.name.trim();
+      if (data.email !== undefined) userUpdates.email = String(data.email).trim().toLowerCase();
+      if (data.mobile !== undefined) userUpdates.mobile = data.mobile ? String(data.mobile).trim() : null;
+      if (data.avatar !== undefined) userUpdates.avatar = data.avatar || null;
+      if (data.branchId !== undefined) userUpdates.branchId = data.branchId || null;
+      if (data.password && String(data.password).trim() !== '') {
+        userUpdates.password = await bcrypt.hash(String(data.password).trim(), 10);
+      }
+      if (Object.keys(userUpdates).length > 0) {
+        await user.update(userUpdates, { transaction });
+      }
+    }
+
+    // Synchronize StudentProfile table
+    const profileUpdates: any = {};
+    if (data.name !== undefined) profileUpdates.displayName = data.name.trim();
+    if (data.email !== undefined) profileUpdates.contactEmail = String(data.email).trim().toLowerCase();
+    if (data.mobile !== undefined) profileUpdates.contactMobile = data.mobile ? String(data.mobile).trim() : null;
+    if (data.avatar !== undefined) profileUpdates.avatar = data.avatar || null;
+    if (data.guardianName !== undefined) profileUpdates.guardianName = data.guardianName ? String(data.guardianName).trim() : null;
+    if (data.guardianMobile !== undefined) profileUpdates.guardianMobile = data.guardianMobile ? String(data.guardianMobile).trim() : null;
+    if (data.aadharNumber !== undefined) profileUpdates.aadharNumber = data.aadharNumber ? String(data.aadharNumber).replace(/\s+/g, '') : null;
+    if (data.gender !== undefined) profileUpdates.gender = data.gender ? String(data.gender).toUpperCase() : null;
+    if (data.address !== undefined) profileUpdates.address = data.address ? String(data.address).trim() : null;
+    if (data.branchId !== undefined) profileUpdates.branchId = data.branchId || null;
+    if (data.status !== undefined) profileUpdates.status = data.status;
+    if (data.joiningDate !== undefined) profileUpdates.joiningDate = new Date(data.joiningDate);
+    if (data.dueAmount !== undefined) profileUpdates.dueAmount = Math.max(0, Number(data.dueAmount) || 0);
+
+    if (Object.keys(profileUpdates).length > 0) {
+      await profile.update(profileUpdates, { transaction });
+    }
+
+    return await StudentProfile.findByPk(id, {
+      include: [
+        { model: User, attributes: ['id', 'name', 'email', 'mobile', 'avatar'] },
+        { model: Branch },
+        { model: SeatAllocation, include: [{ all: true }] },
+        { model: StudentSubscription, include: [{ all: true }] },
+        { model: Payment },
+      ],
+      transaction,
+    });
   }
   async updateStatus(id: string, status: StudentStatus) {
     const profile = await StudentProfile.findByPk(id);

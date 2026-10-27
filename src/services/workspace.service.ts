@@ -860,4 +860,60 @@ export class WorkspaceService {
       return sub;
     });
   }
+
+  async updateWorkspaceSubscription(
+    workspaceId: string,
+    data: {
+      saasPlanId?: string | null;
+      status?: 'TRIAL' | 'ACTIVE' | 'EXPIRED' | 'CANCELLED';
+      currentPeriodEnd?: string | Date | null;
+      trialEndDate?: string | Date | null;
+    },
+  ) {
+    const workspace = await Workspace.findByPk(workspaceId);
+    if (!workspace) throw new NotFoundException('Workspace not found');
+
+    let sub = await WorkspaceSubscription.findOne({
+      where: { workspaceId },
+      order: [['createdAt', 'DESC']],
+    });
+
+    const updatePayload: any = {};
+    if (data.saasPlanId !== undefined) {
+      updatePayload.saasPlanId = data.saasPlanId || null;
+    }
+    if (data.status) {
+      updatePayload.status = data.status;
+    }
+    if (data.currentPeriodEnd !== undefined) {
+      updatePayload.currentPeriodEnd = data.currentPeriodEnd
+        ? new Date(data.currentPeriodEnd)
+        : null;
+    }
+    if (data.trialEndDate !== undefined) {
+      updatePayload.trialEndDate = data.trialEndDate
+        ? new Date(data.trialEndDate)
+        : null;
+    }
+
+    if (sub) {
+      await sub.update(updatePayload);
+    } else {
+      sub = await WorkspaceSubscription.create({
+        workspaceId,
+        saasPlanId: data.saasPlanId || null,
+        status: data.status || 'ACTIVE',
+        currentPeriodStart: new Date(),
+        currentPeriodEnd: data.currentPeriodEnd
+          ? new Date(data.currentPeriodEnd)
+          : null,
+        trialEndDate: data.trialEndDate ? new Date(data.trialEndDate) : null,
+      } as any);
+    }
+
+    return WorkspaceSubscription.findOne({
+      where: { id: sub.id },
+      include: [SaaSPlan],
+    });
+  }
 }

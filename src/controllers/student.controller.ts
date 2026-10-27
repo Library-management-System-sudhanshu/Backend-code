@@ -108,21 +108,26 @@ export class StudentController {
       const actor = (req as AuthenticatedRequest).user!;
       if (
         actor.role === 'STUDENT' &&
-        ['status', 'branchId', 'joiningDate'].some(
+        ['status', 'branchId', 'joiningDate', 'dueAmount'].some(
           (key) => req.body[key] !== undefined,
         )
       ) {
         throw new ForbiddenException(
-          'Students cannot change enrollment status, branch, or joining date',
+          'Students cannot change enrollment status, branch, due amount, or joining date',
         );
       }
-      if (req.body.password !== undefined)
-        throw new ForbiddenException(
-          'Use your own account profile to change your password',
-        );
+      if (req.body.password !== undefined && String(req.body.password).trim() !== '') {
+        if (!['SUPER_ADMIN', 'OWNER', 'MANAGER'].includes(actor.role)) {
+          throw new ForbiddenException(
+            'Only administrators can reset or change a student password',
+          );
+        }
+      }
       const result = await studentService.updateStudent(
         req.params.id as string,
         req.body,
+        undefined,
+        actor,
       );
       res.status(200).json(result);
     } catch (error) {

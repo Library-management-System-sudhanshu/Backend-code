@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import type { SequelizeOptions } from 'sequelize-typescript';
 
 // Kept separate from model loading so configuration can be checked without a DB.
@@ -42,6 +43,28 @@ export function getDatabaseConfig(env: NodeJS.ProcessEnv = process.env): {
     throw new Error('DB_SSL_CA_PATH requires DB_SSL=true.');
   }
 
+  const rejectUnauthorized = env.DB_SSL_REJECT_UNAUTHORIZED === 'false' ? false : true;
+
+  let caContent: string | undefined;
+  if (caPath) {
+    const resolvedPath = fs.existsSync(caPath)
+      ? caPath
+      : fs.existsSync(path.resolve(process.cwd(), caPath))
+      ? path.resolve(process.cwd(), caPath)
+      : path.resolve(__dirname, '../../', caPath);
+
+    if (fs.existsSync(resolvedPath)) {
+      caContent = fs.readFileSync(resolvedPath, 'utf8');
+    } else {
+      caContent = fs.readFileSync(caPath, 'utf8');
+    }
+  } else if (rejectUnauthorized && url && (url.includes('supabase.co') || url.includes('supabase.com'))) {
+    const bundledCa = path.resolve(__dirname, '../../prod-ca-2021.crt');
+    if (fs.existsSync(bundledCa)) {
+      caContent = fs.readFileSync(bundledCa, 'utf8');
+    }
+  }
+
   const options: SequelizeOptions = {
     dialect: 'postgres',
     dialectModule: require('pg'),
@@ -68,8 +91,8 @@ export function getDatabaseConfig(env: NodeJS.ProcessEnv = process.env): {
       keepAliveInitialDelayMillis: 10000,
       ssl: sslEnabled
         ? {
-            rejectUnauthorized: true,
-            ...(caPath ? { ca: fs.readFileSync(caPath, 'utf8') } : {}),
+            rejectUnauthorized,
+            ...(caContent ? { ca: caContent } : {}),
           }
         : false,
     },
