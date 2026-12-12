@@ -494,7 +494,18 @@ export class WorkspaceService {
         where: { userId },
         transaction,
       });
+      const affectedSeatIds: string[] = [];
       for (const profile of studentProfiles) {
+        const userAllocs = await SeatAllocation.findAll({
+          where: { studentProfileId: profile.id },
+          attributes: ['seatId'],
+          transaction,
+        });
+        affectedSeatIds.push(...userAllocs.map((a: any) => a.seatId));
+        await SeatAllocation.update(
+          { isActive: false },
+          { where: { studentProfileId: profile.id }, transaction }
+        );
         await SeatAllocation.destroy({
           where: { studentProfileId: profile.id },
           force: true,
@@ -526,6 +537,19 @@ export class WorkspaceService {
           transaction,
         });
         await profile.destroy({ force: true, transaction });
+      }
+      for (const seatId of new Set(affectedSeatIds)) {
+        const count = await SeatAllocation.count({
+          where: { seatId, isActive: true, endDate: { [Op.gt]: new Date() } },
+          include: [{ model: StudentProfile, required: true }],
+          transaction,
+        });
+        if (!count) {
+          await Seat.update(
+            { status: 'AVAILABLE' as any },
+            { where: { id: seatId, status: 'OCCUPIED' }, transaction }
+          );
+        }
       }
 
       // 4. Clean up audit references where user is referenced
@@ -569,6 +593,19 @@ export class WorkspaceService {
     });
   }
   async createBranch(workspaceId: string, data: any) {
+    const subscription = await WorkspaceSubscription.findOne({
+      where: { workspaceId },
+      include: [SaaSPlan],
+    });
+    const branchLimit = subscription?.saasPlan?.maxBranches ?? -1;
+    if (branchLimit >= 0) {
+      const branchCount = await Branch.count({ where: { workspaceId } });
+      if (branchCount >= branchLimit) {
+        throw new BadRequestException(
+          `Branch limit of ${branchLimit} reached for your subscription plan. Please upgrade to Business or Elite.`,
+        );
+      }
+    }
     return Branch.create({ ...data, workspaceId } as any);
   }
   async updateBranch(id: string, data: any) {
@@ -724,25 +761,30 @@ export class WorkspaceService {
     );
     return sub;
   }
-  async createSaaSPayment(workspaceId: string, saasPlanId: string) {
+  async createSaaSPayment(workspaceId: string, saasPlanId: string, isAnnual: boolean = false) {
     const plan = await SaaSPlan.findOne({
       where: { id: saasPlanId, isActive: true },
     });
     if (!plan) throw new NotFoundException('SaaS Plan not found');
     if (!(await Workspace.findByPk(workspaceId)))
       throw new NotFoundException('Workspace not found');
+
+    const amount = isAnnual && plan.annualPrice ? Number(plan.annualPrice) : Number(plan.price);
+    const durationDays = isAnnual ? 365 : (plan.durationDays || 30);
+
     const payment = await SaaSPayment.create({
       workspaceId,
       saasPlanId,
-      amount: money(plan.price),
+      amount: money(amount),
       currency: 'INR',
-      durationDays: plan.durationDays,
+      durationDays,
       status: 'PENDING',
     } as any);
     const order = await createOrder(Number(payment.amount), payment.id);
     await payment.update({ orderId: order.id });
     return {
       orderId: order.id,
+      keyId: process.env.RAZORPAY_KEY_ID,
       amount: order.amount,
       currency: order.currency,
       planId: plan.id,
@@ -817,6 +859,62 @@ export class WorkspaceService {
         { transaction },
       );
       return sub;
+    });
+  }
+
+  async updateWorkspaceSubscription(
+    workspaceId: string,
+    data: {
+      saasPlanId?: string | null;
+      status?: 'TRIAL' | 'ACTIVE' | 'EXPIRED' | 'CANCELLED';
+      currentPeriodEnd?: string | Date | null;
+      trialEndDate?: string | Date | null;
+    },
+  ) {
+    const workspace = await Workspace.findByPk(workspaceId);
+    if (!workspace) throw new NotFoundException('Workspace not found');
+
+    let sub = await WorkspaceSubscription.findOne({
+      where: { workspaceId },
+      order: [['createdAt', 'DESC']],
+    });
+
+    const updatePayload: any = {};
+    if (data.saasPlanId !== undefined) {
+      updatePayload.saasPlanId = data.saasPlanId || null;
+    }
+    if (data.status) {
+      updatePayload.status = data.status;
+    }
+    if (data.currentPeriodEnd !== undefined) {
+      updatePayload.currentPeriodEnd = data.currentPeriodEnd
+        ? new Date(data.currentPeriodEnd)
+        : null;
+    }
+    if (data.trialEndDate !== undefined) {
+      updatePayload.trialEndDate = data.trialEndDate
+        ? new Date(data.trialEndDate)
+        : null;
+    }
+
+    if (sub) {
+      await sub.update(updatePayload);
+    } else {
+      sub = await WorkspaceSubscription.create({
+        workspaceId,
+        saasPlanId: data.saasPlanId || null,
+        status: data.status || 'ACTIVE',
+        currentPeriodStart: new Date(),
+        currentPeriodEnd: data.currentPeriodEnd
+          ? new Date(data.currentPeriodEnd)
+          : null,
+        trialEndDate: data.trialEndDate ? new Date(data.trialEndDate) : null,
+      } as any);
+    }
+
+    return WorkspaceSubscription.findOne({
+      where: { id: sub.id },
+      include: [SaaSPlan],
     });
   }
 }

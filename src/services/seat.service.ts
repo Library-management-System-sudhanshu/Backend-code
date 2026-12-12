@@ -1,3 +1,4 @@
+import { PaymentService } from './payment.service';
 import { WorkspaceSubscription } from '../models/workspace-subscription.model';
 import { SaaSPlan } from '../models/saas-plan.model';
 import { Floor } from '../models/floor.model';
@@ -19,6 +20,8 @@ import {
   BadRequestException,
 } from '../middlewares/error.middleware';
 
+const paymentService = new PaymentService();
+
 export class SeatService {
   async getSeatMap(branchId: string, studentUserId?: string) {
     return Floor.findAll({
@@ -37,7 +40,7 @@ export class SeatService {
                   include: [
                     {
                       model: StudentProfile,
-                      required: false,
+                      required: true,
                       ...(studentUserId
                         ? {
                             where: { userId: studentUserId },
@@ -81,7 +84,7 @@ export class SeatService {
           include: [
             {
               model: StudentProfile,
-              required: false,
+              required: true,
               ...(studentUserId
                 ? {
                     where: { userId: studentUserId },
@@ -102,6 +105,41 @@ export class SeatService {
   }
 
   async addRoom(floorId: string, name: string) {
+    const floor = await Floor.findByPk(floorId, {
+      include: [Branch],
+    });
+    if (!floor?.branch) throw new NotFoundException('Floor or branch not found');
+    const workspaceId = floor.branch.workspaceId;
+
+    const subscription = await WorkspaceSubscription.findOne({
+      where: { workspaceId },
+      include: [SaaSPlan],
+    });
+
+    const roomLimit = subscription?.saasPlan?.maxRooms ?? -1;
+    if (roomLimit >= 0) {
+      const roomCount = await Room.count({
+        include: [
+          {
+            model: Floor,
+            required: true,
+            include: [
+              {
+                model: Branch,
+                required: true,
+                where: { workspaceId },
+              },
+            ],
+          },
+        ],
+      });
+      if (roomCount >= roomLimit) {
+        throw new BadRequestException(
+          `Room limit of ${roomLimit} reached for your subscription plan. Please upgrade your plan.`,
+        );
+      }
+    }
+
     return Room.create({ floorId, name } as any);
   }
 
@@ -265,24 +303,76 @@ export class SeatService {
         startDate: { [Op.lt]: endDate },
         endDate: { [Op.gt]: startDate },
       },
-      include: [Shift],
+      // Match seat-map visibility: allocations for deleted students do not block seats.
+      include: [Shift, { model: StudentProfile, required: true }],
       transaction,
     });
+    if (!occupied.length) return;
+
     const targetShifts = await Shift.findAll({
       where: { id: shiftIds },
       transaction,
     });
-    for (const allocation of occupied) {
+    if (!targetShifts.length) {
+      throw new BadRequestException('Requested shift not found');
+    }
+
+    // Collect all shift IDs to fetch their details (including baseShiftIds for any clubbed shifts)
+    const allReferencedShiftIds = new Set<string>();
+    for (const s of targetShifts) {
+      allReferencedShiftIds.add(s.id);
+      if (s.type === 'CLUBBED' && Array.isArray(s.baseShiftIds)) {
+        s.baseShiftIds.forEach((id: string) => allReferencedShiftIds.add(id));
+      }
+    }
+    for (const alloc of occupied) {
+      if (alloc.shift) {
+        allReferencedShiftIds.add(alloc.shift.id);
+        if (alloc.shift.type === 'CLUBBED' && Array.isArray(alloc.shift.baseShiftIds)) {
+          alloc.shift.baseShiftIds.forEach((id: string) => allReferencedShiftIds.add(id));
+        }
+      }
+    }
+
+    const allShifts = await Shift.findAll({
+      where: { id: Array.from(allReferencedShiftIds) },
+      transaction,
+    });
+    const shiftMap = new Map<string, Shift>(allShifts.map((s) => [s.id, s]));
+
+    const getBaseShifts = (shift: Shift): Shift[] => {
       if (
-        targetShifts.some(
-          (shift) =>
-            shift.id === allocation.shiftId ||
-            shiftsOverlap(shift, allocation.shift),
-        )
+        shift.type === 'CLUBBED' &&
+        Array.isArray(shift.baseShiftIds) &&
+        shift.baseShiftIds.length > 0
       ) {
-        throw new BadRequestException(
-          'Seat is already allocated during the requested dates and shift',
-        );
+        const bases = shift.baseShiftIds
+          .map((id) => shiftMap.get(id))
+          .filter(Boolean) as Shift[];
+        if (bases.length > 0) return bases;
+      }
+      return [shift];
+    };
+
+    for (const allocation of occupied) {
+      if (!allocation.shift) continue;
+      const occupiedBases = getBaseShifts(allocation.shift);
+
+      for (const target of targetShifts) {
+        const targetBases = getBaseShifts(target);
+
+        for (const tBase of targetBases) {
+          for (const oBase of occupiedBases) {
+            if (
+              tBase.id === oBase.id ||
+              shiftsOverlap(tBase, oBase)
+            ) {
+              throw new BadRequestException(
+                'Seat is already allocated during the requested dates and shift',
+              );
+            }
+          }
+        }
       }
     }
   }
@@ -296,6 +386,7 @@ export class SeatService {
       return;
     const count = await SeatAllocation.count({
       where: { seatId, isActive: true, endDate: { [Op.gt]: new Date() } },
+      include: [{ model: StudentProfile, required: true }],
       transaction,
     });
     await seat.update(
@@ -331,18 +422,22 @@ export class SeatService {
         transaction,
       });
       if (!shift) throw new BadRequestException('Invalid shift');
-      const shiftIds = [
-        ...new Set(shift.type === 'CLUBBED' ? shift.baseShiftIds : [shift.id]),
-      ];
-      const shifts = await Shift.findAll({
-        where: { id: shiftIds, workspaceId: student.workspaceId, type: 'BASE' },
-        transaction,
-      });
-      if (!shiftIds.length || shifts.length !== shiftIds.length)
-        throw new BadRequestException('Invalid base shifts');
+      if (shift.type === 'CLUBBED') {
+        const baseShiftIds = shift.baseShiftIds || [];
+        if (!baseShiftIds.length) {
+          throw new BadRequestException('Clubbed shift has no base shifts');
+        }
+        const baseShifts = await Shift.findAll({
+          where: { id: baseShiftIds, workspaceId: student.workspaceId, type: 'BASE' },
+          transaction,
+        });
+        if (baseShifts.length !== baseShiftIds.length) {
+          throw new BadRequestException('Invalid base shifts');
+        }
+      }
       await this.assertAvailable(
         seatId,
-        shiftIds,
+        [shift.id],
         startDate,
         endDate,
         student.id,
@@ -356,27 +451,52 @@ export class SeatService {
         { isActive: false },
         { where: { studentProfileId, isActive: true }, transaction },
       );
-      let result;
-      for (const id of shiftIds)
-        result = await SeatAllocation.create(
-          {
-            workspaceId: student.workspaceId,
-            studentProfileId,
-            seatId,
-            shiftId: id,
-            startDate,
-            endDate,
-            isActive: true,
-          } as any,
-          { transaction },
-        );
+      const result = await SeatAllocation.create(
+        {
+          workspaceId: student.workspaceId,
+          studentProfileId,
+          seatId,
+          shiftId: shift.id,
+          startDate,
+          endDate,
+          isActive: true,
+        } as any,
+        { transaction },
+      );
       for (const id of new Set([...old.map((a) => a.seatId), seatId]))
         await this.refreshSeat(id, transaction);
-      return result;
+
+      // If payment data is provided, execute payment within the EXACT SAME transaction!
+      // If payment fails (e.g. invalid amount, discount exceeds total, network/validation error),
+      // the error will throw here, causing Sequelize to ROLLBACK the entire transaction.
+      // The seat allocation, seat status update, and old allocation deactivation will all be reverted!
+      let paymentResult: any = null;
+      if (data.payment) {
+        paymentResult = await paymentService.createPayment(
+          {
+            ...data.payment,
+            studentProfileId,
+            shiftId: data.payment.shiftId || shift.id,
+          },
+          true,
+          transaction,
+        );
+      }
+
+      const resObj = typeof (result as any).toJSON === 'function' ? (result as any).toJSON() : result;
+      return {
+        ...resObj,
+        payment: paymentResult?.payment,
+        razorpayOrder: paymentResult?.razorpayOrder,
+      };
     });
   }
 
-  async transferSeat(allocationId: string, targetSeatId: string) {
+  async transferSeat(
+    allocationId: string,
+    targetSeatId?: string,
+    targetShiftId?: string,
+  ) {
     const current = await SeatAllocation.findByPk(allocationId);
     if (!current) throw new NotFoundException('Allocation not found');
     return sequelize.transaction(async (transaction) => {
@@ -394,44 +514,117 @@ export class SeatService {
         { transaction },
       );
       if (!student) throw new NotFoundException('Student not found');
-      await this.seatInBranch(targetSeatId, student.branchId, transaction);
-      if (allocation.seatId === targetSeatId) return allocation;
-      const all = await SeatAllocation.findAll({
-        where: {
-          studentProfileId: student.id,
-          seatId: allocation.seatId,
-          isActive: true,
-        },
-        transaction,
-      });
+
+      const finalSeatId = targetSeatId || allocation.seatId;
+      const finalShiftId = targetShiftId || allocation.shiftId;
+
+      if (
+        allocation.seatId === finalSeatId &&
+        allocation.shiftId === finalShiftId
+      ) {
+        return allocation;
+      }
+
+      await this.seatInBranch(finalSeatId, student.branchId, transaction);
+
       let result;
-      for (const row of all) {
-        const start = row.startDate > new Date() ? row.startDate : new Date();
-        if (row.endDate <= start) continue;
+      if (targetShiftId && targetShiftId !== allocation.shiftId) {
+        const shift = await Shift.findOne({
+          where: { id: targetShiftId, workspaceId: student.workspaceId },
+          transaction,
+        });
+        if (!shift) throw new BadRequestException('Invalid target shift');
+        if (shift.type === 'CLUBBED') {
+          const baseShiftIds = shift.baseShiftIds || [];
+          if (!baseShiftIds.length) {
+            throw new BadRequestException('Clubbed shift has no base shifts');
+          }
+          const baseShifts = await Shift.findAll({
+            where: {
+              id: baseShiftIds,
+              workspaceId: student.workspaceId,
+              type: 'BASE',
+            },
+            transaction,
+          });
+          if (baseShifts.length !== baseShiftIds.length) {
+            throw new BadRequestException('Invalid base shifts');
+          }
+        }
+
+        const start =
+          allocation.startDate > new Date()
+            ? allocation.startDate
+            : new Date();
+        if (allocation.endDate <= start) {
+          throw new BadRequestException('Allocation has already expired');
+        }
+
         await this.assertAvailable(
-          targetSeatId,
-          [row.shiftId],
+          finalSeatId,
+          [shift.id],
           start,
-          row.endDate,
+          allocation.endDate,
           student.id,
           transaction,
         );
-        await row.update({ isActive: false }, { transaction });
+
+        await allocation.update({ isActive: false }, { transaction });
+
         result = await SeatAllocation.create(
           {
-            workspaceId: row.workspaceId,
+            workspaceId: student.workspaceId,
             studentProfileId: student.id,
-            seatId: targetSeatId,
-            shiftId: row.shiftId,
+            seatId: finalSeatId,
+            shiftId: shift.id,
             startDate: start,
-            endDate: row.endDate,
+            endDate: allocation.endDate,
             isActive: true,
           } as any,
           { transaction },
         );
+      } else {
+        const all = await SeatAllocation.findAll({
+          where: {
+            studentProfileId: student.id,
+            seatId: allocation.seatId,
+            isActive: true,
+          },
+          transaction,
+        });
+
+        for (const row of all) {
+          const start =
+            row.startDate > new Date() ? row.startDate : new Date();
+          if (row.endDate <= start) continue;
+          await this.assertAvailable(
+            finalSeatId,
+            [row.shiftId],
+            start,
+            row.endDate,
+            student.id,
+            transaction,
+          );
+          await row.update({ isActive: false }, { transaction });
+          result = await SeatAllocation.create(
+            {
+              workspaceId: row.workspaceId,
+              studentProfileId: student.id,
+              seatId: finalSeatId,
+              shiftId: row.shiftId,
+              startDate: start,
+              endDate: row.endDate,
+              isActive: true,
+            } as any,
+            { transaction },
+          );
+        }
       }
+
       await this.refreshSeat(allocation.seatId, transaction);
-      await this.refreshSeat(targetSeatId, transaction);
+      if (allocation.seatId !== finalSeatId) {
+        await this.refreshSeat(finalSeatId, transaction);
+      }
       return result;
     });
   }
@@ -459,6 +652,13 @@ export class SeatService {
           transaction,
         },
       );
+      await SeatAllocation.destroy({
+        where: {
+          seatId,
+          ...(studentProfileId ? { studentProfileId } : {}),
+        },
+        transaction,
+      });
       await this.refreshSeat(seatId, transaction);
       return { success: true };
     });
@@ -589,9 +789,12 @@ export function shiftsOverlap(
 ): boolean {
   function ranges(shift: Pick<Shift, 'startTime' | 'endTime'>): number[][] {
     const parse = (value: string) => {
-      if (!/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(value) && value !== '24:00')
-        throw new BadRequestException('Invalid shift time');
-      return Number(value.slice(0, 2)) * 60 + Number(value.slice(3));
+      if (!value) return 0;
+      const match = value.match(/^([01]?[0-9]|2[0-4]):([0-5][0-9])/);
+      if (!match) throw new BadRequestException('Invalid shift time: ' + value);
+      const hours = Number(match[1]);
+      const minutes = Number(match[2]);
+      return hours * 60 + minutes;
     };
     const start = parse(shift.startTime),
       end = parse(shift.endTime);

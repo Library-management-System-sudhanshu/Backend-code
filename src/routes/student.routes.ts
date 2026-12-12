@@ -31,19 +31,20 @@ router.post('/join', authenticateJWT, async (req, res, next) => {
     next(error);
   }
 });
+
 // Authenticated routes below
 router.use(authenticateJWT);
 
 router.get(
   '/',
-  requireRoles('OWNER', 'MANAGER', 'STAFF'),
+  requireRoles('SUPER_ADMIN', 'OWNER', 'MANAGER', 'STAFF'),
   tenantIsolation,
   (req, res, next) => controller.listStudents(req, res, next),
 );
 
 router.get(
   '/:id',
-  requireRoles('OWNER', 'MANAGER', 'STAFF', 'STUDENT'),
+  requireRoles('SUPER_ADMIN', 'OWNER', 'MANAGER', 'STAFF', 'STUDENT'),
   tenantIsolation,
   resourceAccess('student', 'id'),
   (req, res, next) => controller.getStudentById(req, res, next),
@@ -51,21 +52,21 @@ router.get(
 
 router.get(
   '/user/:userId',
-  requireRoles('OWNER', 'MANAGER', 'STAFF', 'STUDENT'),
+  requireRoles('SUPER_ADMIN', 'OWNER', 'MANAGER', 'STAFF', 'STUDENT'),
   tenantIsolation,
   (req, res, next) => controller.getStudentByUserId(req, res, next),
 );
 
 router.post(
   '/',
-  requireRoles('OWNER', 'MANAGER', 'STAFF'),
+  requireRoles('SUPER_ADMIN', 'OWNER', 'MANAGER', 'STAFF'),
   tenantIsolation,
   (req, res, next) => controller.createStudent(req, res, next),
 );
 
 router.patch(
   '/:id',
-  requireRoles('OWNER', 'MANAGER', 'STAFF', 'STUDENT'),
+  requireRoles('SUPER_ADMIN', 'OWNER', 'MANAGER', 'STAFF', 'STUDENT'),
   tenantIsolation,
   resourceAccess('student', 'id'),
   (req, res, next) => controller.updateStudent(req, res, next),
@@ -73,7 +74,7 @@ router.patch(
 
 router.patch(
   '/:id/status',
-  requireRoles('OWNER', 'MANAGER'),
+  requireRoles('SUPER_ADMIN', 'OWNER', 'MANAGER'),
   tenantIsolation,
   resourceAccess('student', 'id'),
   (req, res, next) => controller.updateStatus(req, res, next),
@@ -81,7 +82,7 @@ router.patch(
 
 router.delete(
   '/:id',
-  requireRoles('OWNER', 'MANAGER'),
+  requireRoles('SUPER_ADMIN', 'OWNER', 'MANAGER'),
   tenantIsolation,
   resourceAccess('student', 'id'),
   (req, res, next) => controller.deleteStudent(req, res, next),
@@ -89,7 +90,7 @@ router.delete(
 
 router.post(
   '/:id/clear-dues',
-  requireRoles('OWNER', 'MANAGER', 'STAFF'),
+  requireRoles('SUPER_ADMIN', 'OWNER', 'MANAGER', 'STAFF'),
   tenantIsolation,
   resourceAccess('student', 'id'),
   (req, res, next) => controller.clearDues(req, res, next),

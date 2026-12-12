@@ -250,6 +250,7 @@ export class SeatController {
       const result = await seatService.transferSeat(
         req.body.allocationId,
         req.body.targetSeatId,
+        req.body.targetShiftId,
       );
       res.status(200).json(result);
     } catch (error) {

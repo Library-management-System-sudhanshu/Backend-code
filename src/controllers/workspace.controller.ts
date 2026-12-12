@@ -342,10 +342,11 @@ export class WorkspaceController {
     next: NextFunction,
   ): Promise<void> {
     try {
-      const { saasPlanId } = req.body;
+      const { saasPlanId, isAnnual, billingCycle } = req.body;
       const result = await workspaceService.createSaaSPayment(
         req.params.id as string,
         saasPlanId,
+        Boolean(isAnnual || billingCycle === 'ANNUAL'),
       );
       res.status(201).json(result);
     } catch (error) {
@@ -360,6 +361,22 @@ export class WorkspaceController {
   ): Promise<void> {
     try {
       const result = await workspaceService.verifySaaSPayment(
+        req.params.id as string,
+        req.body,
+      );
+      res.status(200).json(result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async updateWorkspaceSubscription(
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> {
+    try {
+      const result = await workspaceService.updateWorkspaceSubscription(
         req.params.id as string,
         req.body,
       );

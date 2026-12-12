@@ -1,7 +1,14 @@
+import dns from 'node:dns';
 import { Sequelize, Model } from 'sequelize-typescript';
 import * as models from '../models';
 import dotenv from 'dotenv';
 import { getDatabaseConfig } from './database-options';
+
+// On macOS and cellular/hotspot networks, DNS can resolve synthesized IPv6 addresses
+// that lack valid routing, leading to EHOSTUNREACH. Enforcing IPv4 first avoids this.
+if (typeof dns.setDefaultResultOrder === 'function') {
+  dns.setDefaultResultOrder('ipv4first');
+}
 
 dotenv.config();
 

@@ -53,4 +53,14 @@ describe('database configuration', () => {
     expect(() => getDatabaseConfig({ DB_SSL: 'tru' })).toThrow('DB_SSL must');
     expect(() => getDatabaseConfig({ DB_SSL: 'false', DB_SSL_CA_PATH: './cert.cer' })).toThrow('requires');
   });
+
+  it('allows disabling rejectUnauthorized via DB_SSL_REJECT_UNAUTHORIZED', () => {
+    const result = getDatabaseConfig({
+      DATABASE_URL: url,
+      DB_SSL_REJECT_UNAUTHORIZED: 'false',
+    });
+    expect(result.options.dialectOptions).toMatchObject({
+      ssl: { rejectUnauthorized: false },
+    });
+  });
 });

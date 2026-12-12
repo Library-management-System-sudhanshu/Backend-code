@@ -17,11 +17,11 @@ import sequelize from '../config/database';
 import crypto from 'node:crypto';
 
 export class PaymentService {
-  async createPayment(data: any, allowPartial = false) {
+  async createPayment(data: any, allowPartial = false, existingTransaction?: Transaction) {
     const amount = money(data.amount);
     if (!Object.values(PaymentMethod).includes(data.method))
       throw new BadRequestException('Invalid payment method');
-    const student = await StudentProfile.findByPk(data.studentProfileId);
+    const student = await StudentProfile.findByPk(data.studentProfileId, existingTransaction ? { transaction: existingTransaction } : undefined);
     if (!student) throw new NotFoundException('Student profile not found');
     let plan: SubscriptionPlan | null = null;
     if (data.subscriptionPlanId) {
@@ -31,24 +31,46 @@ export class PaymentService {
           workspaceId: student.workspaceId,
           isActive: true,
         },
+        transaction: existingTransaction,
       });
       if (!plan) throw new BadRequestException('Invalid subscription plan');
     } else if (data.shiftId) {
       const shift = await Shift.findOne({
         where: { id: data.shiftId, workspaceId: student.workspaceId },
+        transaction: existingTransaction,
       });
       if (!shift) throw new BadRequestException('Invalid shift');
-      const months = Number(data.durationMonths ?? 1);
-      if (!Number.isInteger(months) || months < 1 || months > 24)
-        throw new BadRequestException('Invalid duration');
+
+      let months = 1;
+      if (data.durationMonths) {
+        const parsed = parseInt(String(data.durationMonths), 10);
+        if (!isNaN(parsed) && parsed >= 1 && parsed <= 24) {
+          months = parsed;
+        }
+      } else if (shift.customPricing && Array.isArray(shift.customPricing) && data.totalAmount) {
+        const cp = shift.customPricing.find(
+          (c: any) => Number(c.price) === Number(data.totalAmount),
+        );
+        if (cp && typeof cp.label === 'string') {
+          const num = parseInt(cp.label, 10);
+          if (!isNaN(num) && num >= 1 && num <= 24) {
+            months = num;
+          }
+        }
+      }
+
+      // If client sent totalAmount, respect it as the plan price; otherwise compute from shift price
       const price =
-        months === 3
-          ? (shift.price3Months ?? Number(shift.price) * 3)
-          : months === 6
-            ? (shift.price6Months ?? Number(shift.price) * 6)
-            : Number(shift.price) * months;
+        data.totalAmount !== undefined && data.totalAmount !== null && Number(data.totalAmount) > 0
+          ? Number(data.totalAmount)
+          : months === 3
+            ? (shift.price3Months ?? Number(shift.price) * 3)
+            : months === 6
+              ? (shift.price6Months ?? Number(shift.price) * 6)
+              : Number(shift.price) * months;
+
       // Include price in the generated name so a new price never mutates historical terms.
-      const name = `${shift.name} ${months}-Month Plan (${money(price)} INR)`;
+      const name = `${shift.name} ${months > 1 ? `${months}-Month ` : ''}Plan (${money(price)} INR)`;
       [plan] = await SubscriptionPlan.findOrCreate({
         where: { workspaceId: student.workspaceId, name },
         defaults: {
@@ -58,10 +80,14 @@ export class PaymentService {
           durationDays: months * 30,
           isActive: true,
         } as any,
+        transaction: existingTransaction,
       });
     }
+
     const totalAmount = money(
-      plan ? plan.price : (data.totalAmount ?? amount),
+      data.totalAmount !== undefined && data.totalAmount !== null && Number(data.totalAmount) > 0
+        ? data.totalAmount
+        : (plan ? plan.price : amount),
       'Total amount',
     );
     const discountAmount = money(data.discountAmount ?? 0, 'Discount', true);
@@ -82,7 +108,7 @@ export class PaymentService {
         'Student online payments must cover the full plan amount',
       );
     }
-    const payment = await sequelize.transaction(async (transaction) => {
+    const runInTx = async (transaction: Transaction) => {
       const row = await Payment.create(
         {
           workspaceId: student.workspaceId,
@@ -98,17 +124,22 @@ export class PaymentService {
         } as any,
         { transaction },
       );
-      if (data.method === PaymentMethod.CASH)
-        await this.settle(row, `CASH-${crypto.randomUUID()}`, transaction);
+      if (data.method === PaymentMethod.CASH || data.method === PaymentMethod.UPI)
+        await this.settle(row, `${data.method}-${crypto.randomUUID()}`, transaction);
       return row;
-    });
+    };
+
+    const payment = existingTransaction
+      ? await runInTx(existingTransaction)
+      : await sequelize.transaction(runInTx);
     if (data.method === PaymentMethod.RAZORPAY) {
       // Failed provider calls leave a pending record; they never return a fabricated order or grant access.
       const order = await createOrder(amount, payment.id);
-      await payment.update({ orderId: order.id, transactionId: order.id });
+      await payment.update({ orderId: order.id, transactionId: order.id }, existingTransaction ? { transaction: existingTransaction } : undefined);
       return {
         payment,
         razorpayOrder: {
+          keyId: process.env.RAZORPAY_KEY_ID,
           id: order.id,
           amount: order.amount,
           currency: order.currency,
@@ -282,8 +313,8 @@ export class PaymentService {
         {
           model: StudentProfile,
           required: false,
-          attributes: ['id'],
-          include: [{ model: User, attributes: ['id', 'name', 'email'] }],
+          attributes: ['id', 'displayName', 'contactEmail', 'contactMobile', 'dueAmount'],
+          include: [{ model: User, attributes: ['id', 'name', 'email', 'mobile'] }],
         },
       ],
       order: [['createdAt', 'DESC']],
@@ -311,8 +342,8 @@ export class PaymentService {
         {
           model: StudentProfile,
           required: false,
-          attributes: ['id'],
-          include: [{ model: User, attributes: ['id', 'name', 'email'] }],
+          attributes: ['id', 'displayName', 'contactEmail', 'contactMobile', 'dueAmount'],
+          include: [{ model: User, attributes: ['id', 'name', 'email', 'mobile'] }],
         },
       ],
     });

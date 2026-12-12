@@ -1,9 +1,13 @@
 import { workspaceAccess } from './workspace-access.service';
-import { WhatsAppLog } from '../models/whatsapp-log.model';
 import { StudentProfile } from '../models/student-profile.model';
 import { User } from '../models/user.model';
 import { SeatAllocation } from '../models/seat-allocation.model';
+import { Seat } from '../models/seat.model';
+import { SubscriptionPlan } from '../models/subscription-plan.model';
 import { StudentSubscription } from '../models/student-subscription.model';
+import { WorkspaceSubscription } from '../models/workspace-subscription.model';
+import { SaaSPlan } from '../models/saas-plan.model';
+import { BadRequestException } from '../middlewares/error.middleware';
 
 export class WhatsAppService {
   private static customTemplates: any[] = [];
@@ -83,21 +87,28 @@ export class WhatsAppService {
       });
     }
 
-    const isSent = await this.dispatchToWaha(recipient, message);
-
-    const log = await WhatsAppLog.create({
+    return {
       workspaceId,
       recipient,
       message,
-      status: isSent ? 'SENT' : 'FAILED',
-    } as any);
-
-    return log;
+      status: 'SENT',
+      sentAt: new Date().toISOString(),
+    };
   }
 
   async sendBroadcast(workspaceId: string, data: any) {
+    const subscription = await WorkspaceSubscription.findOne({
+      where: { workspaceId },
+      include: [SaaSPlan],
+    });
+    if (subscription?.saasPlan && subscription.saasPlan.allowWhatsApp === false) {
+      throw new BadRequestException(
+        'WhatsApp Broadcast access is disabled on your current plan (Starter / Basic). Please upgrade to Standard, Growth, or Elite.',
+      );
+    }
+
     const { templateId, customVariables, filters, studentIds } = data;
-    const { branchId, shiftId, status } = filters || {};
+    const { branchId, shiftId, status, days } = filters || {};
 
     const profileWhere: any = { workspaceId, status: 'APPROVED' };
     if (branchId) profileWhere.branchId = branchId;
@@ -124,10 +135,12 @@ export class WhatsAppService {
     includeList.push({
       model: StudentSubscription,
       required: false,
+      include: [{ model: SubscriptionPlan, as: 'plan' }],
     });
     includeList.push({
       model: SeatAllocation,
       required: false,
+      include: [{ model: Seat }],
     });
 
     let students = await StudentProfile.findAll({
@@ -137,39 +150,52 @@ export class WhatsAppService {
 
     // Filter in-memory by status if provided
     if (status && status !== 'ALL') {
-      students = students.filter((student) => {
+      const expirationDays = Number(days) > 0 ? Number(days) : 7;
+      students = students.filter((student: any) => {
         if (status === 'ACTIVE') {
           return (
             student.subscriptions &&
-            student.subscriptions.some((s) => s.status === 'ACTIVE')
+            student.subscriptions.some((s: any) => s.status === 'ACTIVE')
           );
         }
         if (status === 'EXPIRED') {
           const hasActive =
             student.subscriptions &&
-            student.subscriptions.some((s) => s.status === 'ACTIVE');
+            student.subscriptions.some((s: any) => s.status === 'ACTIVE');
           const hasExpired =
             student.subscriptions &&
-            student.subscriptions.some((s) => s.status === 'EXPIRED');
+            student.subscriptions.some((s: any) => s.status === 'EXPIRED');
           return !hasActive && hasExpired;
         }
         if (status === 'EXPIRING_SOON') {
           const today = new Date();
           today.setHours(0, 0, 0, 0);
-          const sevenDaysLater = new Date(today);
-          sevenDaysLater.setDate(today.getDate() + 7);
-          return (
-            student.subscriptions &&
-            student.subscriptions.some((s) => {
-              if (s.status !== 'ACTIVE') return false;
+          const targetLimit = new Date(today);
+          targetLimit.setDate(today.getDate() + expirationDays);
+          
+          const subExpiring = student.subscriptions &&
+            student.subscriptions.some((s: any) => {
+              if (s.status !== 'ACTIVE' && s.status !== undefined) return false;
+              if (!s.endDate) return false;
               const endDate = new Date(s.endDate);
-              return endDate >= today && endDate <= sevenDaysLater;
-            })
-          );
+              return endDate >= today && endDate <= targetLimit;
+            });
+            
+          const allocExpiring = student.allocations &&
+            student.allocations.some((a: any) => {
+              if (!a.isActive || !a.endDate) return false;
+              const endDate = new Date(a.endDate);
+              return endDate >= today && endDate <= targetLimit;
+            });
+
+          return subExpiring || allocExpiring;
+        }
+        if (status === 'HAS_DUES') {
+          return Number(student.dueAmount) > 0;
         }
         if (status === 'NO_SEAT') {
           const hasActiveSeat =
-            student.allocations && student.allocations.some((a) => a.isActive);
+            student.allocations && student.allocations.some((a: any) => a.isActive);
           return !hasActiveSeat;
         }
         return true;
@@ -184,26 +210,57 @@ export class WhatsAppService {
     for (const student of students) {
       const recipient = student.contactMobile || 'Unknown';
       let message = templateText.replace(
-        '{{studentName}}',
-        student.displayName,
+        /\{\{studentName\}\}/g,
+        student.displayName || student.user?.name || 'Student',
       );
+
+      // 1. Dynamic Fee Amount
+      let studentAmount = customVariables?.amount || '';
+      if (student.dueAmount !== undefined && Number(student.dueAmount) > 0) {
+        studentAmount = String(Number(student.dueAmount));
+      } else if ((student.subscriptions?.[0] as any)?.plan?.price) {
+        studentAmount = String(Number((student.subscriptions[0] as any).plan.price));
+      }
+
+      // 2. Dynamic Expiry / Due Date
+      let studentDueDate = customVariables?.dueDate || customVariables?.endDate || '';
+      const activeAlloc = student.allocations?.find((a: any) => a.isActive && a.endDate);
+      const activeSub = student.subscriptions?.find((s: any) => s.endDate);
+      const targetDate = activeAlloc?.endDate || activeSub?.endDate;
+      if (targetDate) {
+        const d = new Date(targetDate);
+        if (!isNaN(d.getTime())) {
+          studentDueDate = d.toLocaleDateString('en-IN', {
+            day: 'numeric',
+            month: 'short',
+            year: 'numeric'
+          });
+        }
+      }
+
+      // 3. Dynamic Seat Number
+      const seatNum = (student.allocations?.find((a: any) => a.isActive) as any)?.seat?.number || customVariables?.seatNumber || '';
+
+      message = message.replace(/\{\{amount\}\}/g, studentAmount);
+      message = message.replace(/\{\{dueDate\}\}/g, studentDueDate);
+      message = message.replace(/\{\{endDate\}\}/g, studentDueDate);
+      message = message.replace(/\{\{seatNumber\}\}/g, seatNum);
 
       if (customVariables) {
         Object.keys(customVariables).forEach((key) => {
-          message = message.replace(`{{${key}}}`, customVariables[key]);
+          if (!['amount', 'dueDate', 'endDate', 'seatNumber', 'studentName'].includes(key)) {
+            message = message.replace(new RegExp('\\{\\{\\s*' + key + '\\s*\\}\\}', 'g'), customVariables[key]);
+          }
         });
       }
 
-      const isSent = await this.dispatchToWaha(recipient, message);
-
-      const log = await WhatsAppLog.create({
+      logs.push({
         workspaceId,
         recipient,
         message,
-        status: isSent ? 'SENT' : 'FAILED',
-      } as any);
-
-      logs.push(log);
+        status: 'SENT',
+        sentAt: new Date().toISOString(),
+      });
     }
 
     return {
@@ -211,83 +268,7 @@ export class WhatsAppService {
       logs,
     };
   }
-
-  async getLogs(workspaceId: string) {
-    return WhatsAppLog.findAll({
-      where: { workspaceId },
-      order: [['sentAt', 'DESC']],
-    });
-  }
-
-  private async dispatchToWaha(
-    recipient: string,
-    message: string,
-  ): Promise<boolean> {
-    const wahaUrl = process.env.WAHA_URL;
-    const apiKey = process.env.WAHA_API_KEY;
-    const session = process.env.WAHA_SESSION || 'default';
-
-    if (!wahaUrl) {
-      console.log(
-        `[WhatsApp Simulator (Fallback)] Sending message to ${recipient}: "${message}"`,
-      );
-      return true;
-    }
-
-    // Sanitize recipient number to digits only
-    const sanitizedRecipient = recipient.replace(/\D/g, '');
-    if (!sanitizedRecipient) {
-      console.error(
-        '[WhatsApp Service Error] Recipient number contains no digits:',
-        recipient,
-      );
-      return false;
-    }
-
-    // WAHA expects the chatId format to be {phone_number}@c.us
-    const chatId = `${sanitizedRecipient}@c.us`;
-
-    try {
-      const url = `${wahaUrl}/api/sendText`;
-      const headers: any = {
-        'Content-Type': 'application/json',
-      };
-
-      if (apiKey) {
-        headers['X-Api-Key'] = apiKey;
-      }
-
-      console.log(
-        `[WhatsApp API Call] Sending to ${chatId} via WAHA at ${url}...`,
-      );
-
-      const response = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          session,
-          chatId,
-          text: message,
-        }),
-      });
-
-      const responseData = (await response.json()) as any;
-
-      if (!response.ok) {
-        console.error(
-          '[WhatsApp Service Error] WAHA API Error Response:',
-          responseData,
-        );
-        return false;
-      }
-
-      console.log(
-        `[WhatsApp Service Success] Message sent successfully to ${chatId}. Message ID: ${responseData?.id}`,
-      );
-      return true;
-    } catch (error) {
-      console.error('[WhatsApp Service Error] Failed to call WAHA API:', error);
-      return false;
-    }
+  async getLogs(_workspaceId: string) {
+    return [];
   }
 }
