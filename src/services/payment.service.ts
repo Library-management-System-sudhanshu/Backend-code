@@ -139,6 +139,7 @@ export class PaymentService {
       return {
         payment,
         razorpayOrder: {
+          keyId: process.env.RAZORPAY_KEY_ID,
           id: order.id,
           amount: order.amount,
           currency: order.currency,
@@ -312,8 +313,8 @@ export class PaymentService {
         {
           model: StudentProfile,
           required: false,
-          attributes: ['id'],
-          include: [{ model: User, attributes: ['id', 'name', 'email'] }],
+          attributes: ['id', 'displayName', 'contactEmail', 'contactMobile', 'dueAmount'],
+          include: [{ model: User, attributes: ['id', 'name', 'email', 'mobile'] }],
         },
       ],
       order: [['createdAt', 'DESC']],
@@ -341,8 +342,8 @@ export class PaymentService {
         {
           model: StudentProfile,
           required: false,
-          attributes: ['id'],
-          include: [{ model: User, attributes: ['id', 'name', 'email'] }],
+          attributes: ['id', 'displayName', 'contactEmail', 'contactMobile', 'dueAmount'],
+          include: [{ model: User, attributes: ['id', 'name', 'email', 'mobile'] }],
         },
       ],
     });

@@ -784,6 +784,7 @@ export class WorkspaceService {
     await payment.update({ orderId: order.id });
     return {
       orderId: order.id,
+      keyId: process.env.RAZORPAY_KEY_ID,
       amount: order.amount,
       currency: order.currency,
       planId: plan.id,

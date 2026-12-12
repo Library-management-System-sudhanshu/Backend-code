@@ -296,6 +296,8 @@ export class StudentService {
         'An account with this email already exists. Ask the student to sign in and submit a library join request.',
       );
     }
+    const admissionMethod = data.paymentMethod || 'CASH';
+    if (!['CASH', 'UPI'].includes(admissionMethod)) throw new BadRequestException('Admission payment must be CASH or UPI');
     const hashedPassword = await bcrypt.hash(
       data.password || crypto.randomBytes(32).toString('base64url'),
       10,
@@ -402,10 +404,10 @@ export class StudentService {
             subscriptionPlanId: plan.id,
             totalAmount: Number(plan.price),
             discountAmount,
-            method: 'CASH',
+            method: admissionMethod,
             status: dueAmount > 0 ? 'PARTIAL' : 'PAID',
             paidAt: data.joiningDate ? new Date(data.joiningDate) : new Date(),
-            transactionId: `CASH-REG-${Date.now()}`,
+            transactionId: `${admissionMethod}-REG-${Date.now()}`,
             invoiceUrl: `https://studyflow-receipts.s3.amazonaws.com/invoice_${Date.now()}.pdf`,
             dueDate: new Date(
               (data.joiningDate
@@ -500,10 +502,10 @@ export class StudentService {
             subscriptionPlanId: plan.id,
             totalAmount: Number(plan.price),
             discountAmount,
-            method: 'CASH',
+            method: admissionMethod,
             status: dueAmount > 0 ? 'PARTIAL' : 'PAID',
             paidAt: new Date(),
-            transactionId: `CASH-REG-SHIFT-${Date.now()}`,
+            transactionId: `${admissionMethod}-REG-SHIFT-${Date.now()}`,
             invoiceUrl: `https://studyflow-receipts.s3.amazonaws.com/invoice_${Date.now()}.pdf`,
             dueDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
           } as any,
@@ -781,7 +783,7 @@ export class StudentService {
       throw new BadRequestException('Amount must be greater than zero');
     if (amount > (profile.dueAmount || 0))
       throw new BadRequestException('Amount exceeds due balance');
-    await Payment.create(
+    const payment = await Payment.create(
       {
         workspaceId: profile.workspaceId,
         branchId: profile.branchId,
@@ -796,6 +798,6 @@ export class StudentService {
     );
     profile.dueAmount = (profile.dueAmount || 0) - amount;
     await profile.save({ transaction });
-    return profile;
+    return { ...profile.toJSON(), payment: payment.toJSON() };
   }
 }

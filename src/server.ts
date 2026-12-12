@@ -68,12 +68,62 @@ async function startServer() {
       );
     });
   } catch (error) {
+    const hint = getDatabaseErrorHint(error);
     console.error(
       '[Server] Unable to connect to the database or start server:',
       error,
     );
+    if (hint) {
+      console.error(`\n[Database Hint] ${hint}\n`);
+    }
     process.exit(1);
   }
+}
+
+function getDatabaseErrorHint(error: unknown): string | null {
+  const err = error as {
+    message?: string;
+    parent?: { message?: string };
+    original?: { message?: string };
+  };
+  const message = [
+    err?.message,
+    err?.parent?.message,
+    err?.original?.message,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  if (/tenant\/user\s+.+\s+not found/i.test(message)) {
+    return (
+      'Supabase pooler could not find this project/user. ' +
+      'Your Supabase project may be paused (restore it from the Supabase Dashboard), ' +
+      'deleted, or DATABASE_URL in .env has the wrong project reference or pooler region.'
+    );
+  }
+
+  if (/password authentication failed/i.test(message)) {
+    return (
+      'Database password authentication failed. ' +
+      'Verify the password in DATABASE_URL (.env) and ensure special characters are URL-encoded.'
+    );
+  }
+
+  if (/ECONNREFUSED/i.test(message)) {
+    return (
+      'Database connection was refused. ' +
+      'Verify that the database host and port in DATABASE_URL are correct and reachable.'
+    );
+  }
+
+  if (/ENOTFOUND/i.test(message)) {
+    return (
+      'Database host could not be resolved (ENOTFOUND). ' +
+      'Check your internet connection and verify the host in DATABASE_URL.'
+    );
+  }
+
+  return null;
 }
 
 startServer();
